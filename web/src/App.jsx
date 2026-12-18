@@ -86,7 +86,6 @@ export default function App() {
   const friendCallStateRef = useRef(null);
   const incomingCallStateRef = useRef(null);
 
-  // Read notification call information when WORLDCHAT opens.
   const notificationCallIdRef = useRef(
     new URLSearchParams(window.location.search).get("callId")
   );
@@ -102,6 +101,7 @@ export default function App() {
   // Restore Friends tab when opened from a notification.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+
     if (params.get("tab") === "friends" || params.get("callId")) {
       setTab("friends");
     }
@@ -301,13 +301,19 @@ export default function App() {
       } catch {}
     });
 
-    // IMPORTANT: Restore the incoming call after opening from a notification.
+    // Restore incoming calls, including calls opened from notifications.
     socket.on("incoming-friend-call", payload => {
       const requestedCallId = notificationCallIdRef.current;
 
+      const eventCallId =
+        payload.pendingCallId ||
+        payload.callId ||
+        payload.id;
+
       if (
         requestedCallId &&
-        payload.pendingCallId !== requestedCallId
+        eventCallId &&
+        requestedCallId !== eventCallId
       ) {
         return;
       }
@@ -326,19 +332,17 @@ export default function App() {
       setTab("friends");
       setIncomingCall(payload);
 
-      if (requestedCallId) {
-        notificationCallIdRef.current = null;
+      notificationCallIdRef.current = null;
 
-        const url = new URL(window.location.href);
-        url.searchParams.delete("callId");
-        url.searchParams.delete("action");
+      const url = new URL(window.location.href);
+      url.searchParams.delete("callId");
+      url.searchParams.delete("action");
 
-        window.history.replaceState(
-          {},
-          "",
-          url.pathname + url.search + url.hash
-        );
-      }
+      window.history.replaceState(
+        {},
+        "",
+        url.pathname + url.search + url.hash
+      );
 
       setNotice(
         notificationAnswerRequestedRef.current
