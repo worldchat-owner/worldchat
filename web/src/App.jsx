@@ -37,6 +37,10 @@ const [privateDraft, setPrivateDraft] = useState("");
   const [muted, setMuted] = useState(false);
   const [cameraOff, setCameraOff] = useState(false);
   const [mobileMenu, setMobileMenu] = useState(false);
+  const [incomingCall, setIncomingCall] = useState(null);
+  const [friendCall, setFriendCall] = useState(null);
+  const [friendCallMuted, setFriendCallMuted] = useState(false);
+  const [friendCameraOff, setFriendCameraOff] = useState(false);
   const socketRef = useRef(null);
   const localVideo = useRef(null);
   const remoteVideo = useRef(null);
@@ -44,6 +48,19 @@ const [privateDraft, setPrivateDraft] = useState("");
   const peer = useRef(null);
   const pendingOffer = useRef(null);
   const chatEnd = useRef(null);
+  const friendPeer = useRef(null);
+  const friendLocalStream = useRef(null);
+  const friendLocalVideo = useRef(null);
+  const friendRemoteVideo = useRef(null);
+  const friendRemoteAudio = useRef(null);
+  const friendIceQueue = useRef([]);
+  const friendCallTypeRef = useRef("video");
+  const matchStateRef = useRef(null);
+  const friendCallStateRef = useRef(null);
+  const incomingCallStateRef = useRef(null);
+  matchStateRef.current = match;
+  friendCallStateRef.current = friendCall;
+  incomingCallStateRef.current = incomingCall;
 
   useEffect(() => {
     if (!supabase) return;
@@ -60,11 +77,19 @@ const [privateDraft, setPrivateDraft] = useState("");
   }, [session]);
 
   useEffect(() => {
-    if (!session) return;
+    if (!session || !supabase) return;
+
     const socket = io(signalUrl, { transports: ["websocket"] });
     socketRef.current = socket;
-    socket.on("connect", () => setNotice("Secure connection ready"));
+
+    socket.on("connect", () => {
+      setNotice("Secure connection ready");
+      socket.emit("register-user", { accessToken: session.access_token });
+    });
+    socket.on("user-registered", () => setNotice("WORLDCHAT connected and ready for friend calls."));
+    socket.on("registration-error", (message) => setNotice(message || "Could not register for friend calls."));
     socket.on("connect_error", () => setNotice("Matching server unavailable — start the server to chat."));
+
     socket.on("match-found", async (payload) => {
       setMatch(payload);
       setStatus("Partner found");
@@ -78,26 +103,131 @@ const [privateDraft, setPrivateDraft] = useState("");
       setMessages([]);
     });
     socket.on("chat-message", (msg) => setMessages((old) => [...old, msg]));
+
     socket.on("webrtc-offer", async ({ offer }) => {
-      pendingOffer.current = offer;
-      await prepareVideo(false);
-      if (peer.current) {
-        await peer.current.setRemoteDescription(new RTCSessionDescription(offer));
-        const answer = await peer.current.createAnswer();
-        await peer.current.setLocalDescription(answer);
-        socket.emit("webrtc-answer", { answer });
+      try {
+        await prepareVideo(false);
+        if (peer.current) {
+          await peer.current.setRemoteDescription(new RTCSessionDescription(offer));
+          const answer = await peer.current.createAnswer();
+          await peer.current.setLocalDescription(answer);
+          socket.emit("webrtc-answer", { answer });
+        }
+      } catch (error) {
+        setNotice("Could not connect random video chat.");
       }
     });
     socket.on("webrtc-answer", async ({ answer }) => {
-      if (peer.current) await peer.current.setRemoteDescription(new RTCSessionDescription(answer));
+      try {
+        if (peer.current) await peer.current.setRemoteDescription(new RTCSessionDescription(answer));
+      } catch {}
     });
     socket.on("webrtc-ice", async ({ candidate }) => {
-      try { if (peer.current && candidate) await peer.current.addIceCandidate(new RTCIceCandidate(candidate)); } catch {}
+      try {
+        if (peer.current && candidate) await peer.current.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch {}
     });
-    return () => { socket.disconnect(); closePeer(); };
+
+    // Friend-to-friend call events
+    socket.on("incoming-friend-call", (payload) => {
+      if (friendCallStateRef.current || incomingCallStateRef.current || matchStateRef.current) {
+        socket.emit("friend-call-decline", { fromUserId: payload.fromUserId });
+        return;
+      }
+      setIncomingCall(payload);
+      setNotice(payload.callType === "audio" ? "Incoming voice call!" : "Incoming video call!");
+    });
+    socket.on("friend-call-ringing", ({ callType }) => {
+      setFriendCall((old) => old ? { ...old, status: "Ringing…", callType } : old);
+    });
+    socket.on("friend-call-accepted", async () => {
+      try {
+        if (!friendLocalStream.current) {
+          friendLocalStream.current = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+            video: friendCallTypeRef.current === "video"
+          });
+        }
+        const pc = createFriendPeer();
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        socket.emit("friend-webrtc-offer", { offer });
+        setFriendCall((old) => old ? { ...old, status: "Connecting…" } : old);
+      } catch (error) {
+        setNotice(error.name === "NotAllowedError" ? "Allow microphone and camera access to call." : "Could not start the call.");
+        socket.emit("friend-call-end");
+        cleanupFriendCall(false);
+      }
+    });
+    socket.on("friend-webrtc-offer", async ({ offer }) => {
+      try {
+        if (!friendPeer.current || !friendLocalStream.current) return;
+        await friendPeer.current.setRemoteDescription(new RTCSessionDescription(offer));
+        for (const candidate of friendIceQueue.current) {
+          await friendPeer.current.addIceCandidate(candidate);
+        }
+        friendIceQueue.current = [];
+        const answer = await friendPeer.current.createAnswer();
+        await friendPeer.current.setLocalDescription(answer);
+        socket.emit("friend-webrtc-answer", { answer });
+        setFriendCall((old) => old ? { ...old, status: "Connected" } : old);
+      } catch (error) {
+        setNotice("Could not answer the friend call.");
+        socket.emit("friend-call-end");
+        cleanupFriendCall(false);
+      }
+    });
+    socket.on("friend-webrtc-answer", async ({ answer }) => {
+      try {
+        if (friendPeer.current) {
+          await friendPeer.current.setRemoteDescription(new RTCSessionDescription(answer));
+          for (const candidate of friendIceQueue.current) {
+            await friendPeer.current.addIceCandidate(candidate);
+          }
+          friendIceQueue.current = [];
+          setFriendCall((old) => old ? { ...old, status: "Connected" } : old);
+        }
+      } catch {}
+    });
+    socket.on("friend-webrtc-ice", async ({ candidate }) => {
+      if (!candidate) return;
+      try {
+        const ice = new RTCIceCandidate(candidate);
+        if (friendPeer.current?.remoteDescription) {
+          await friendPeer.current.addIceCandidate(ice);
+        } else {
+          friendIceQueue.current.push(ice);
+        }
+      } catch {}
+    });
+    socket.on("friend-call-declined", () => {
+      setNotice("Your friend declined the call.");
+      cleanupFriendCall(false);
+    });
+    socket.on("friend-call-ended", () => {
+      setNotice("Friend call ended.");
+      cleanupFriendCall(false);
+    });
+    socket.on("friend-call-error", (message) => {
+      setNotice(message || "Friend call could not be started.");
+      cleanupFriendCall(false);
+    });
+
+    return () => {
+      socket.disconnect();
+      if (socketRef.current === socket) socketRef.current = null;
+      closePeer();
+      cleanupFriendCall(false);
+    };
   }, [session, mode]);
 
   useEffect(() => { chatEnd.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
+
+  useEffect(() => {
+    if (friendCall && friendLocalStream.current && friendLocalVideo.current) {
+      friendLocalVideo.current.srcObject = friendLocalStream.current;
+    }
+  }, [friendCall]);
 
 
   useEffect(() => {
@@ -208,6 +338,129 @@ const [privateDraft, setPrivateDraft] = useState("");
     socketRef.current?.emit("chat-message", { text: body });
     setDraft("");
   }
+  function createFriendPeer() {
+    if (friendPeer.current) return friendPeer.current;
+
+    const pc = new RTCPeerConnection({
+      iceServers: [
+        { urls: "stun:stun.l.google.com:19302" }
+      ]
+    });
+    friendPeer.current = pc;
+
+    friendLocalStream.current?.getTracks().forEach((track) => {
+      pc.addTrack(track, friendLocalStream.current);
+    });
+    if (friendLocalVideo.current && friendLocalStream.current) {
+      friendLocalVideo.current.srcObject = friendLocalStream.current;
+    }
+
+    pc.ontrack = (event) => {
+      const stream = event.streams[0];
+      if (friendRemoteVideo.current) friendRemoteVideo.current.srcObject = stream;
+      if (friendRemoteAudio.current) friendRemoteAudio.current.srcObject = stream;
+    };
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        socketRef.current?.emit("friend-webrtc-ice", { candidate: event.candidate });
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "connected") {
+        setFriendCall((old) => old ? { ...old, status: "Connected" } : old);
+      } else if (["failed", "disconnected"].includes(pc.connectionState)) {
+        setNotice("Call connection interrupted. You may need to call again.");
+      }
+    };
+
+    return pc;
+  }
+
+  async function startFriendCall(friend, callType) {
+    if (!socketRef.current?.connected) {
+      setNotice("WORLDCHAT calling server is not connected.");
+      return;
+    }
+    if (match) {
+      setNotice("Please end your random chat before calling a friend.");
+      return;
+    }
+    if (friendCall || incomingCall) return;
+
+    friendCallTypeRef.current = callType;
+    setFriendCall({
+      peerId: friend.id,
+      displayName: friend.display_name || friend.username || "Friend",
+      callType,
+      status: "Calling…"
+    });
+    socketRef.current.emit("friend-call-request", {
+      toUserId: friend.id,
+      callType
+    });
+  }
+
+  async function acceptFriendCall() {
+    if (!incomingCall || !socketRef.current?.connected) return;
+    const call = incomingCall;
+    try {
+      friendCallTypeRef.current = call.callType;
+      friendLocalStream.current = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: call.callType === "video"
+      });
+      if (friendLocalVideo.current) friendLocalVideo.current.srcObject = friendLocalStream.current;
+      createFriendPeer();
+      setFriendCall({
+        peerId: call.fromUserId,
+        displayName: "WORLDCHAT friend",
+        callType: call.callType,
+        status: "Connecting…"
+      });
+      setIncomingCall(null);
+      socketRef.current.emit("friend-call-accept", { fromUserId: call.fromUserId });
+    } catch (error) {
+      setNotice(error.name === "NotAllowedError" ? "Allow microphone and camera access to answer." : "Could not access your microphone or camera.");
+      socketRef.current.emit("friend-call-decline", { fromUserId: call.fromUserId });
+      setIncomingCall(null);
+      cleanupFriendCall(false);
+    }
+  }
+
+  function declineFriendCall() {
+    if (incomingCall) {
+      socketRef.current?.emit("friend-call-decline", { fromUserId: incomingCall.fromUserId });
+    }
+    setIncomingCall(null);
+  }
+
+  function cleanupFriendCall(notifyServer = false) {
+    if (notifyServer) socketRef.current?.emit("friend-call-end");
+    if (friendPeer.current) {
+      friendPeer.current.ontrack = null;
+      friendPeer.current.onicecandidate = null;
+      friendPeer.current.close();
+      friendPeer.current = null;
+    }
+    if (friendLocalStream.current) {
+      friendLocalStream.current.getTracks().forEach((track) => track.stop());
+      friendLocalStream.current = null;
+    }
+    if (friendLocalVideo.current) friendLocalVideo.current.srcObject = null;
+    if (friendRemoteVideo.current) friendRemoteVideo.current.srcObject = null;
+    if (friendRemoteAudio.current) friendRemoteAudio.current.srcObject = null;
+    friendIceQueue.current = [];
+    setFriendCall(null);
+    setFriendCallMuted(false);
+    setFriendCameraOff(false);
+  }
+
+  function endFriendCall() {
+    cleanupFriendCall(true);
+  }
+
   async function loadFriends() {
     const { data } = await supabase.from("friendships").select("id, requester, addressee, status, requester_profile:profiles!friendships_requester_fkey(id,username,display_name), addressee_profile:profiles!friendships_addressee_fkey(id,username,display_name)").or(`requester.eq.${session.user.id},addressee.eq.${session.user.id}`).eq("status", "accepted");
     setFriends(data || []);
@@ -355,12 +608,17 @@ async function sendPrivateMessage(e) {
         <h3 className="subsection-title">Friend requests <span className="count">{requests.length}</span></h3>
         {requests.length===0 ? <p className="muted">No pending requests right now.</p> : requests.map(r=><div className="friend-row" key={r.id}><span className="avatar">{(r.requester_profile?.display_name||"U")[0]}</span><div className="friend-meta"><b>{r.requester_profile?.display_name||"WORLDCHAT user"}</b><small>@{r.requester_profile?.username}</small></div><button className="button button-dark button-small" onClick={()=>acceptRequest(r.id)}><Check size={15}/> Accept</button></div>)}
         <h3 className="subsection-title">Your friends <span className="count">{friends.length}</span></h3>
-        {friends.length===0 ? <p className="muted">Your friend list will appear here after requests are accepted.</p> : friends.map(f=>{const p=f.requester===session.user.id?f.addressee_profile:f.requester_profile;return <div className="friend-row" key={f.id}><span className="avatar">{(p?.display_name||"U")[0]}</span><div className="friend-meta"><b>{p?.display_name}</b><small>@{p?.username}</small></div><button
-  className="button button-dark button-small"
-  onClick={() => openPrivateChat(f)}
->
-  <MessageCircle size={15} /> Message
-</button></div>})}
+        {friends.length===0 ? <p className="muted">Your friend list will appear here after requests are accepted.</p> : friends.map(f=>{const p=f.requester===session.user.id?f.addressee_profile:f.requester_profile;return <div className="friend-row" key={f.id}><span className="avatar">{(p?.display_name||"U")[0]}</span><div className="friend-meta"><b>{p?.display_name}</b><small>@{p?.username}</small></div><div className="friend-actions">
+  <button className="button button-outline button-small" onClick={() => openPrivateChat(f)}>
+    <MessageCircle size={15} /> Message
+  </button>
+  <button className="button button-outline button-small" title="Voice call" onClick={() => startFriendCall({ id: f.requester === session.user.id ? f.addressee : f.requester, display_name: p?.display_name, username: p?.username }, "audio")}>
+    <Phone size={15} /> Voice
+  </button>
+  <button className="button button-dark button-small" title="Video call" onClick={() => startFriendCall({ id: f.requester === session.user.id ? f.addressee : f.requester, display_name: p?.display_name, username: p?.username }, "video")}>
+    <Video size={15} /> Video
+  </button>
+</div></div>})}
     
 {selectedFriend && (
   <div className="content-card">
@@ -412,6 +670,59 @@ async function sendPrivateMessage(e) {
         <form onSubmit={saveProfile} className="profile-form"><label>Display name<input value={profile.display_name||""} onChange={e=>setProfile({...profile,display_name:e.target.value})} placeholder="How should people see you?"/></label><label>Unique username<input value={profile.username||""} onChange={e=>setProfile({...profile,username:e.target.value.replace(/[^a-z0-9_]/gi,"")})} placeholder="your_username"/></label><label>Gender (for matching)<select value={profile.gender||"Woman"} onChange={e=>setProfile({...profile,gender:e.target.value})}><option>Woman</option><option>Man</option><option>Non-binary</option><option>Prefer not to say</option></select></label><label>Country<select value={profile.country||"Japan"} onChange={e=>setProfile({...profile,country:e.target.value})}>{countries.filter(c=>c!=="Worldwide").map(c=><option key={c}>{c}</option>)}</select></label><button className="button button-dark" type="submit">Save profile</button></form>
         <div className="profile-id"><div><small>YOUR WORLDCHAT ID</small><b>@{profile.username||"choose_a_username"}</b></div><button className="icon-button" onClick={()=>{navigator.clipboard?.writeText("@"+(profile.username||""));setNotice("Username copied.")}}><Copy size={17}/></button></div>
       </section>}
+      {incomingCall && (
+        <div className="call-overlay" style={{ position: "fixed", inset: 0, zIndex: 1000, background: "rgba(8, 12, 24, 0.78)", display: "grid", placeItems: "center", padding: 20 }}>
+          <div className="call-dialog" style={{ width: "min(440px, 100%)", background: "white", color: "#172033", borderRadius: 18, padding: 24, boxShadow: "0 20px 70px rgba(0,0,0,.3)" }}>
+            <span className="eyebrow">INCOMING {incomingCall.callType === "audio" ? "VOICE" : "VIDEO"} CALL</span>
+            <h2>WORLDCHAT friend is calling</h2>
+            <p>Would you like to answer?</p>
+            <div className="call-dialog-actions" style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 20 }}>
+              <button className="button button-dark" onClick={acceptFriendCall}><Phone size={16} /> Accept</button>
+              <button className="button button-outline" onClick={declineFriendCall}><X size={16} /> Decline</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {friendCall && (
+        <div className="call-overlay" style={{ position: "fixed", inset: 0, zIndex: 1000, background: "rgba(8, 12, 24, 0.86)", display: "grid", placeItems: "center", padding: 20 }}>
+          <div className="call-dialog active-call-dialog" style={{ width: "min(760px, 100%)", maxHeight: "90vh", overflowY: "auto", background: "white", color: "#172033", borderRadius: 18, padding: 24, boxShadow: "0 20px 70px rgba(0,0,0,.3)" }}>
+            <div className="section-heading">
+              <div>
+                <span className="eyebrow">PRIVATE {friendCall.callType === "audio" ? "VOICE" : "VIDEO"} CALL</span>
+                <h2>{friendCall.displayName}</h2>
+                <small>{friendCall.status}</small>
+              </div>
+              <span className="connection-badge connected">{friendCall.status === "Connected" ? "LIVE" : "CALLING"}</span>
+            </div>
+            {friendCall.callType === "video" ? (
+              <div className="friend-call-videos" style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 10 }}>
+                <video ref={friendRemoteVideo} autoPlay playsInline style={{ width: "100%", minHeight: 220, background: "#111827", borderRadius: 12, objectFit: "cover" }} />
+                <video ref={friendLocalVideo} autoPlay muted playsInline className="friend-local-call-video" style={{ width: "100%", minHeight: 140, background: "#111827", borderRadius: 12, objectFit: "cover" }} />
+              </div>
+            ) : (
+              <div className="friend-audio-call" style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12, padding: 36, background: "#f2f5fa", borderRadius: 14 }}><Phone size={34} /><b>Voice call</b><span>Keep talking and enjoy your conversation.</span>
+                <audio ref={friendRemoteAudio} autoPlay />
+                <video ref={friendLocalVideo} autoPlay muted playsInline style={{ width: 1, height: 1, opacity: 0, position: "absolute" }} />
+              </div>
+            )}
+            <div className="call-dialog-actions" style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 20 }}>
+              <button className="button button-outline" onClick={() => {
+                const next = !friendCallMuted;
+                setFriendCallMuted(next);
+                friendLocalStream.current?.getAudioTracks().forEach((track) => { track.enabled = !next; });
+              }}>{friendCallMuted ? <MicOff size={16} /> : <Mic size={16} />} {friendCallMuted ? "Unmute" : "Mute"}</button>
+              {friendCall.callType === "video" && <button className="button button-outline" onClick={() => {
+                const next = !friendCameraOff;
+                setFriendCameraOff(next);
+                friendLocalStream.current?.getVideoTracks().forEach((track) => { track.enabled = !next; });
+              }}>{friendCameraOff ? <VideoOff size={16} /> : <Video size={16} />} {friendCameraOff ? "Camera on" : "Camera off"}</button>}
+              <button className="button button-dark" onClick={endFriendCall}><Phone size={16} /> End call</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <footer className="footer"><span>© 2026 WORLDCHAT</span><span><ShieldCheck size={14}/> Connect respectfully · 18+ only</span><span>Built for real conversations</span></footer>
     </main>
   </div>;
