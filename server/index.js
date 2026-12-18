@@ -160,6 +160,7 @@ async function verifyRequestUser(req) {
   return verifySupabaseUser(token);
 }
 
+// FIXED: Include both apikey and Authorization headers.
 function adminHeaders(extra = {}) {
   if (!SUPABASE_SERVICE_ROLE_KEY) {
     throw new Error("SUPABASE_SERVICE_ROLE_KEY is missing.");
@@ -167,6 +168,7 @@ function adminHeaders(extra = {}) {
 
   return {
     apikey: SUPABASE_SERVICE_ROLE_KEY,
+    Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
     "Content-Type": "application/json",
     ...extra
   };
