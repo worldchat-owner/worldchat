@@ -22,7 +22,6 @@ function urlBase64ToUint8Array(base64String) {
   const base64 = (base64String + padding)
     .replace(/-/g, "+")
     .replace(/_/g, "/");
-
   const rawData = window.atob(base64);
   return Uint8Array.from(rawData, char => char.charCodeAt(0));
 }
@@ -66,7 +65,6 @@ export default function App() {
   const [friendCallMuted, setFriendCallMuted] = useState(false);
   const [friendCameraOff, setFriendCameraOff] = useState(false);
 
-  // Push notification state
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
   const [notificationLoading, setNotificationLoading] = useState(false);
 
@@ -88,20 +86,28 @@ export default function App() {
   const friendCallStateRef = useRef(null);
   const incomingCallStateRef = useRef(null);
 
+  // Read notification call information when WORLDCHAT opens.
+  const notificationCallIdRef = useRef(
+    new URLSearchParams(window.location.search).get("callId")
+  );
+
+  const notificationAnswerRequestedRef = useRef(
+    new URLSearchParams(window.location.search).get("action") === "answer"
+  );
+
   matchStateRef.current = match;
   friendCallStateRef.current = friendCall;
   incomingCallStateRef.current = incomingCall;
 
-  // Restore the Friends tab when a notification opens WORLDCHAT
+  // Restore Friends tab when opened from a notification.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-
-    if (params.get("tab") === "friends") {
+    if (params.get("tab") === "friends" || params.get("callId")) {
       setTab("friends");
     }
   }, []);
 
-  // Authentication
+  // Authentication.
   useEffect(() => {
     if (!supabase) return;
 
@@ -116,16 +122,15 @@ export default function App() {
     return () => listener.subscription.unsubscribe();
   }, []);
 
-  // Load profile and friends
+  // Load profile and friends.
   useEffect(() => {
     if (!session || !supabase) return;
-
     loadProfile();
     loadFriends();
     loadRequests();
   }, [session]);
 
-  // Check whether push notifications are already enabled
+  // Check push notification status.
   useEffect(() => {
     if (!session || !("serviceWorker" in navigator)) {
       setNotificationsEnabled(false);
@@ -137,15 +142,13 @@ export default function App() {
     async function checkNotificationStatus() {
       try {
         const registration = await navigator.serviceWorker.getRegistration("/");
-
         if (!registration) return;
 
         const subscription = await registration.pushManager.getSubscription();
 
         if (!cancelled) {
           setNotificationsEnabled(
-            !!subscription &&
-            Notification.permission === "granted"
+            !!subscription && Notification.permission === "granted"
           );
         }
       } catch (error) {
@@ -154,13 +157,10 @@ export default function App() {
     }
 
     checkNotificationStatus();
-
-    return () => {
-      cancelled = true;
-    };
+    return () => { cancelled = true; };
   }, [session]);
 
-  // Enable push notifications
+  // Enable push notifications.
   async function enableNotifications() {
     if (!session) {
       setNotice("Please sign in before enabling notifications.");
@@ -215,9 +215,7 @@ export default function App() {
 
       if (!response.ok) {
         const result = await response.json().catch(() => ({}));
-        throw new Error(
-          result.error || "Could not save your notification subscription."
-        );
+        throw new Error(result.error || "Could not save your notification subscription.");
       }
 
       setNotificationsEnabled(true);
@@ -230,7 +228,7 @@ export default function App() {
     }
   }
 
-  // Socket connection and calling
+  // Socket connection and calling.
   useEffect(() => {
     if (!session || !supabase) return;
 
@@ -277,15 +275,12 @@ export default function App() {
         await prepareVideo(false);
 
         if (peer.current) {
-          await peer.current.setRemoteDescription(
-            new RTCSessionDescription(offer)
-          );
-
+          await peer.current.setRemoteDescription(new RTCSessionDescription(offer));
           const answer = await peer.current.createAnswer();
           await peer.current.setLocalDescription(answer);
           socket.emit("webrtc-answer", { answer });
         }
-      } catch (error) {
+      } catch {
         setNotice("Could not connect random video chat.");
       }
     });
@@ -293,9 +288,7 @@ export default function App() {
     socket.on("webrtc-answer", async ({ answer }) => {
       try {
         if (peer.current) {
-          await peer.current.setRemoteDescription(
-            new RTCSessionDescription(answer)
-          );
+          await peer.current.setRemoteDescription(new RTCSessionDescription(answer));
         }
       } catch {}
     });
@@ -303,14 +296,22 @@ export default function App() {
     socket.on("webrtc-ice", async ({ candidate }) => {
       try {
         if (peer.current && candidate) {
-          await peer.current.addIceCandidate(
-            new RTCIceCandidate(candidate)
-          );
+          await peer.current.addIceCandidate(new RTCIceCandidate(candidate));
         }
       } catch {}
     });
 
+    // IMPORTANT: Restore the incoming call after opening from a notification.
     socket.on("incoming-friend-call", payload => {
+      const requestedCallId = notificationCallIdRef.current;
+
+      if (
+        requestedCallId &&
+        payload.pendingCallId !== requestedCallId
+      ) {
+        return;
+      }
+
       if (
         friendCallStateRef.current ||
         incomingCallStateRef.current ||
@@ -322,12 +323,32 @@ export default function App() {
         return;
       }
 
+      setTab("friends");
       setIncomingCall(payload);
+
+      if (requestedCallId) {
+        notificationCallIdRef.current = null;
+
+        const url = new URL(window.location.href);
+        url.searchParams.delete("callId");
+        url.searchParams.delete("action");
+
+        window.history.replaceState(
+          {},
+          "",
+          url.pathname + url.search + url.hash
+        );
+      }
+
       setNotice(
-        payload.callType === "audio"
-          ? "Incoming voice call!"
-          : "Incoming video call!"
+        notificationAnswerRequestedRef.current
+          ? "Your friend is calling! Tap Accept to answer."
+          : payload.callType === "audio"
+            ? "Incoming voice call!"
+            : "Incoming video call!"
       );
+
+      notificationAnswerRequestedRef.current = false;
     });
 
     socket.on("friend-call-ringing", ({ callType }) => {
@@ -360,7 +381,6 @@ export default function App() {
             ? "Allow microphone and camera access to call."
             : "Could not start the call."
         );
-
         socket.emit("friend-call-end");
         cleanupFriendCall(false);
       }
@@ -370,14 +390,11 @@ export default function App() {
       try {
         if (!friendPeer.current || !friendLocalStream.current) return;
 
-        await friendPeer.current.setRemoteDescription(
-          new RTCSessionDescription(offer)
-        );
+        await friendPeer.current.setRemoteDescription(new RTCSessionDescription(offer));
 
         for (const candidate of friendIceQueue.current) {
           await friendPeer.current.addIceCandidate(candidate);
         }
-
         friendIceQueue.current = [];
 
         const answer = await friendPeer.current.createAnswer();
@@ -387,7 +404,7 @@ export default function App() {
         setFriendCall(old =>
           old ? { ...old, status: "Connected" } : old
         );
-      } catch (error) {
+      } catch {
         setNotice("Could not answer the friend call.");
         socket.emit("friend-call-end");
         cleanupFriendCall(false);
@@ -397,14 +414,11 @@ export default function App() {
     socket.on("friend-webrtc-answer", async ({ answer }) => {
       try {
         if (friendPeer.current) {
-          await friendPeer.current.setRemoteDescription(
-            new RTCSessionDescription(answer)
-          );
+          await friendPeer.current.setRemoteDescription(new RTCSessionDescription(answer));
 
           for (const candidate of friendIceQueue.current) {
             await friendPeer.current.addIceCandidate(candidate);
           }
-
           friendIceQueue.current = [];
 
           setFriendCall(old =>
@@ -419,7 +433,6 @@ export default function App() {
 
       try {
         const ice = new RTCIceCandidate(candidate);
-
         if (friendPeer.current?.remoteDescription) {
           await friendPeer.current.addIceCandidate(ice);
         } else {
@@ -465,7 +478,7 @@ export default function App() {
     }
   }, [friendCall]);
 
-  // Private message realtime updates
+  // Private message realtime updates.
   useEffect(() => {
     if (!session || !selectedFriend || !supabase) return;
 
@@ -481,10 +494,7 @@ export default function App() {
         },
         payload => {
           setPrivateMessages(old => {
-            if (old.some(message => message.id === payload.new.id)) {
-              return old;
-            }
-
+            if (old.some(message => message.id === payload.new.id)) return old;
             return [...old, payload.new];
           });
         }
@@ -505,9 +515,7 @@ export default function App() {
 
     if (data) {
       setProfile(data);
-      if (data.username) {
-        setNotice(`Welcome back, @${data.username}`);
-      }
+      if (data.username) setNotice(`Welcome back, @${data.username}`);
     } else {
       const suggested = (session.user.email || "traveler")
         .split("@")[0]
@@ -517,19 +525,16 @@ export default function App() {
       setProfile({
         ...blankProfile,
         username: suggested,
-        display_name:
-          session.user.user_metadata?.full_name || suggested
+        display_name: session.user.user_metadata?.full_name || suggested
       });
     }
   }
 
   async function saveProfile(e) {
     e?.preventDefault();
-
     if (!supabase || !session) return;
 
-    const clean = profile.username
-      .toLowerCase()
+    const clean = profile.username.toLowerCase()
       .replace(/[^a-z0-9_]/g, "")
       .slice(0, 20);
 
@@ -547,10 +552,7 @@ export default function App() {
       });
 
     setNotice(error ? error.message : "Profile saved.");
-
-    if (!error) {
-      setProfile(p => ({ ...p, username: clean }));
-    }
+    if (!error) setProfile(p => ({ ...p, username: clean }));
   }
 
   async function signIn() {
@@ -592,22 +594,17 @@ export default function App() {
   async function prepareVideo(initiator) {
     try {
       if (!localStream.current) {
-        localStream.current =
-          await navigator.mediaDevices.getUserMedia({
-            video: true,
-            audio: true
-          });
+        localStream.current = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: true
+        });
       }
 
-      if (localVideo.current) {
-        localVideo.current.srcObject = localStream.current;
-      }
+      if (localVideo.current) localVideo.current.srcObject = localStream.current;
 
       if (!peer.current) {
         const pc = new RTCPeerConnection({
-          iceServers: [
-            { urls: "stun:stun.l.google.com:19302" }
-          ]
+          iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
         });
 
         peer.current = pc;
@@ -617,16 +614,12 @@ export default function App() {
         });
 
         pc.ontrack = event => {
-          if (remoteVideo.current) {
-            remoteVideo.current.srcObject = event.streams[0];
-          }
+          if (remoteVideo.current) remoteVideo.current.srcObject = event.streams[0];
         };
 
         pc.onicecandidate = event => {
           if (event.candidate) {
-            socketRef.current?.emit("webrtc-ice", {
-              candidate: event.candidate
-            });
+            socketRef.current?.emit("webrtc-ice", { candidate: event.candidate });
           }
         };
       }
@@ -639,7 +632,6 @@ export default function App() {
         await peer.current.setRemoteDescription(
           new RTCSessionDescription(pendingOffer.current)
         );
-
         const answer = await peer.current.createAnswer();
         await peer.current.setLocalDescription(answer);
         socketRef.current?.emit("webrtc-answer", { answer });
@@ -656,9 +648,7 @@ export default function App() {
 
   function startMatching() {
     if (!socketRef.current?.connected) {
-      return setNotice(
-        "Matching server is not connected. Start the server and try again."
-      );
+      return setNotice("Matching server is not connected. Start the server and try again.");
     }
 
     closePeer();
@@ -694,10 +684,8 @@ export default function App() {
 
   function sendMessage(e) {
     e?.preventDefault();
-
     const body = draft.trim();
     if (!body || !match) return;
-
     socketRef.current?.emit("chat-message", { text: body });
     setDraft("");
   }
@@ -706,9 +694,7 @@ export default function App() {
     if (friendPeer.current) return friendPeer.current;
 
     const pc = new RTCPeerConnection({
-      iceServers: [
-        { urls: "stun:stun.l.google.com:19302" }
-      ]
+      iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
     });
 
     friendPeer.current = pc;
@@ -723,32 +709,20 @@ export default function App() {
 
     pc.ontrack = event => {
       const stream = event.streams[0];
-
-      if (friendRemoteVideo.current) {
-        friendRemoteVideo.current.srcObject = stream;
-      }
-
-      if (friendRemoteAudio.current) {
-        friendRemoteAudio.current.srcObject = stream;
-      }
+      if (friendRemoteVideo.current) friendRemoteVideo.current.srcObject = stream;
+      if (friendRemoteAudio.current) friendRemoteAudio.current.srcObject = stream;
     };
 
     pc.onicecandidate = event => {
       if (event.candidate) {
-        socketRef.current?.emit("friend-webrtc-ice", {
-          candidate: event.candidate
-        });
+        socketRef.current?.emit("friend-webrtc-ice", { candidate: event.candidate });
       }
     };
 
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === "connected") {
-        setFriendCall(old =>
-          old ? { ...old, status: "Connected" } : old
-        );
-      } else if (
-        ["failed", "disconnected"].includes(pc.connectionState)
-      ) {
+        setFriendCall(old => old ? { ...old, status: "Connected" } : old);
+      } else if (["failed", "disconnected"].includes(pc.connectionState)) {
         setNotice("Call connection interrupted. You may need to call again.");
       }
     };
@@ -792,11 +766,10 @@ export default function App() {
     try {
       friendCallTypeRef.current = call.callType;
 
-      friendLocalStream.current =
-        await navigator.mediaDevices.getUserMedia({
-          audio: true,
-          video: call.callType === "video"
-        });
+      friendLocalStream.current = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: call.callType === "video"
+      });
 
       if (friendLocalVideo.current) {
         friendLocalVideo.current.srcObject = friendLocalStream.current;
@@ -838,14 +811,11 @@ export default function App() {
         fromUserId: incomingCall.fromUserId
       });
     }
-
     setIncomingCall(null);
   }
 
   function cleanupFriendCall(notifyServer = false) {
-    if (notifyServer) {
-      socketRef.current?.emit("friend-call-end");
-    }
+    if (notifyServer) socketRef.current?.emit("friend-call-end");
 
     if (friendPeer.current) {
       friendPeer.current.ontrack = null;
@@ -859,17 +829,9 @@ export default function App() {
       friendLocalStream.current = null;
     }
 
-    if (friendLocalVideo.current) {
-      friendLocalVideo.current.srcObject = null;
-    }
-
-    if (friendRemoteVideo.current) {
-      friendRemoteVideo.current.srcObject = null;
-    }
-
-    if (friendRemoteAudio.current) {
-      friendRemoteAudio.current.srcObject = null;
-    }
+    if (friendLocalVideo.current) friendLocalVideo.current.srcObject = null;
+    if (friendRemoteVideo.current) friendRemoteVideo.current.srcObject = null;
+    if (friendRemoteAudio.current) friendRemoteAudio.current.srcObject = null;
 
     friendIceQueue.current = [];
     setFriendCall(null);
@@ -884,12 +846,8 @@ export default function App() {
   async function loadFriends() {
     const { data } = await supabase
       .from("friendships")
-      .select(
-        "id, requester, addressee, status, requester_profile:profiles!friendships_requester_fkey(id,username,display_name), addressee_profile:profiles!friendships_addressee_fkey(id,username,display_name)"
-      )
-      .or(
-        `requester.eq.${session.user.id},addressee.eq.${session.user.id}`
-      )
+      .select("id, requester, addressee, status, requester_profile:profiles!friendships_requester_fkey(id,username,display_name), addressee_profile:profiles!friendships_addressee_fkey(id,username,display_name)")
+      .or(`requester.eq.${session.user.id},addressee.eq.${session.user.id}`)
       .eq("status", "accepted");
 
     setFriends(data || []);
@@ -898,9 +856,7 @@ export default function App() {
   async function loadRequests() {
     const { data } = await supabase
       .from("friendships")
-      .select(
-        "id, requester, requester_profile:profiles!friendships_requester_fkey(username,display_name)"
-      )
+      .select("id, requester, requester_profile:profiles!friendships_requester_fkey(username,display_name)")
       .eq("addressee", session.user.id)
       .eq("status", "pending");
 
@@ -908,15 +864,13 @@ export default function App() {
   }
 
   async function openPrivateChat(friend) {
-    const friendProfile =
-      friend.requester === session.user.id
-        ? friend.addressee_profile
-        : friend.requester_profile;
+    const friendProfile = friend.requester === session.user.id
+      ? friend.addressee_profile
+      : friend.requester_profile;
 
-    const friendUserId =
-      friend.requester === session.user.id
-        ? friend.addressee
-        : friend.requester;
+    const friendUserId = friend.requester === session.user.id
+      ? friend.addressee
+      : friend.requester;
 
     setSelectedFriend({
       id: friendUserId,
@@ -929,9 +883,7 @@ export default function App() {
     const { data, error } = await supabase
       .from("private_messages")
       .select("*")
-      .or(
-        `and(sender_id.eq.${session.user.id},recipient_id.eq.${friendUserId}),and(sender_id.eq.${friendUserId},recipient_id.eq.${session.user.id})`
-      )
+      .or(`and(sender_id.eq.${session.user.id},recipient_id.eq.${friendUserId}),and(sender_id.eq.${friendUserId},recipient_id.eq.${session.user.id})`)
       .order("created_at", { ascending: true });
 
     if (error) {
@@ -942,12 +894,9 @@ export default function App() {
     setPrivateMessages(data || []);
   }
 
-  // Send private message and notify the recipient
   async function sendPrivateMessage(e) {
     e?.preventDefault();
-
     const body = privateDraft.trim();
-
     if (!body || !selectedFriend || !session) return;
 
     const { data, error } = await supabase
@@ -968,7 +917,6 @@ export default function App() {
     setPrivateMessages(old => [...old, data]);
     setPrivateDraft("");
 
-    // Send a background push notification to the recipient
     try {
       const response = await fetch(`${signalUrl}/push/message`, {
         method: "POST",
@@ -976,17 +924,12 @@ export default function App() {
           "Content-Type": "application/json",
           Authorization: `Bearer ${session.access_token}`
         },
-        body: JSON.stringify({
-          recipientId: selectedFriend.id
-        })
+        body: JSON.stringify({ recipientId: selectedFriend.id })
       });
 
       if (!response.ok) {
         const result = await response.json().catch(() => ({}));
-        console.error(
-          "Message notification failed:",
-          result.error || response.status
-        );
+        console.error("Message notification failed:", result.error || response.status);
       }
     } catch (error) {
       console.error("Message notification failed:", error);
@@ -1003,13 +946,8 @@ export default function App() {
       .eq("username", id)
       .maybeSingle();
 
-    if (findError || !person) {
-      return setNotice("We couldn't find that username.");
-    }
-
-    if (person.id === session.user.id) {
-      return setNotice("You can't add yourself.");
-    }
+    if (findError || !person) return setNotice("We couldn't find that username.");
+    if (person.id === session.user.id) return setNotice("You can't add yourself.");
 
     const { error } = await supabase
       .from("friendships")
@@ -1019,10 +957,9 @@ export default function App() {
         status: "pending"
       });
 
-    setNotice(
-      error
-        ? "Request could not be sent. It may already exist."
-        : "Friend request sent!"
+    setNotice(error
+      ? "Request could not be sent. It may already exist."
+      : "Friend request sent!"
     );
 
     setFriendId("");
@@ -1058,74 +995,45 @@ export default function App() {
   }
 
   const authenticated = !!session;
-  const displayName =
-    profile.display_name ||
-    session?.user?.user_metadata?.full_name ||
-    "Traveler";
-
+  const displayName = profile.display_name ||
+    session?.user?.user_metadata?.full_name || "Traveler";
   const initials = displayName.slice(0, 1).toUpperCase();
 
   return (
     <div className="app-shell">
       <header className="topbar">
-        <a
-          className="brand"
-          href="#"
-          onClick={e => {
-            e.preventDefault();
-            setTab("discover");
-          }}
-        >
+        <a className="brand" href="#" onClick={e => {
+          e.preventDefault();
+          setTab("discover");
+        }}>
           <span className="brand-mark"><Globe2 size={21} /></span>
           <span>WORLD<span className="brand-accent">CHAT</span></span>
         </a>
 
         <nav className={mobileMenu ? "nav-links open" : "nav-links"}>
-          <button
-            className={tab === "discover" ? "nav-item active" : "nav-item"}
-            onClick={() => {
-              setTab("discover");
-              setMobileMenu(false);
-            }}
-          >
+          <button className={tab === "discover" ? "nav-item active" : "nav-item"}
+            onClick={() => { setTab("discover"); setMobileMenu(false); }}>
             <Globe2 size={17} /> Discover
           </button>
-
-          <button
-            className={tab === "friends" ? "nav-item active" : "nav-item"}
-            onClick={() => {
-              setTab("friends");
-              setMobileMenu(false);
-            }}
-          >
+          <button className={tab === "friends" ? "nav-item active" : "nav-item"}
+            onClick={() => { setTab("friends"); setMobileMenu(false); }}>
             <Users size={17} /> Friends
           </button>
-
-          <button
-            className={tab === "profile" ? "nav-item active" : "nav-item"}
-            onClick={() => {
-              setTab("profile");
-              setMobileMenu(false);
-            }}
-          >
+          <button className={tab === "profile" ? "nav-item active" : "nav-item"}
+            onClick={() => { setTab("profile"); setMobileMenu(false); }}>
             <Settings size={17} /> Profile
           </button>
         </nav>
 
         <div className="top-actions">
           {authenticated && (
-            <button
-              className="button button-outline button-small"
+            <button className="button button-outline button-small"
               onClick={enableNotifications}
               disabled={notificationLoading || notificationsEnabled}
-              title="Enable background notifications"
-            >
+              title="Enable background notifications">
               <Bell size={15} />
-              {notificationLoading
-                ? "Enabling..."
-                : notificationsEnabled
-                  ? "Notifications on ✓"
-                  : "Enable Notifications"}
+              {notificationLoading ? "Enabling..." :
+                notificationsEnabled ? "Notifications on ✓" : "Enable Notifications"}
             </button>
           )}
 
@@ -1135,28 +1043,18 @@ export default function App() {
                 <span className="avatar">{initials}</span>
                 <span>{displayName}</span>
               </div>
-
-              <button
-                className="icon-button"
-                title="Sign out"
-                onClick={signOut}
-              >
+              <button className="icon-button" title="Sign out" onClick={signOut}>
                 <LogOut size={17} />
               </button>
             </>
           ) : (
-            <button
-              className="button button-dark button-small"
-              onClick={signIn}
-            >
+            <button className="button button-dark button-small" onClick={signIn}>
               Sign in with Google
             </button>
           )}
 
-          <button
-            className="icon-button menu-toggle"
-            onClick={() => setMobileMenu(!mobileMenu)}
-          >
+          <button className="icon-button menu-toggle"
+            onClick={() => setMobileMenu(!mobileMenu)}>
             <Menu size={20} />
           </button>
         </div>
@@ -1169,23 +1067,16 @@ export default function App() {
               <Sparkles size={14} /> YOUR WORLD, ONE CONVERSATION AWAY
             </div>
             <h1>Meet someone <span>new.</span></h1>
-            <p className="subheading">
-              Real conversations with people around the world.
-            </p>
+            <p className="subheading">Real conversations with people around the world.</p>
           </div>
-
-          <div className="online-chip">
-            <span className="pulse-dot"></span> A place to connect
-          </div>
+          <div className="online-chip"><span className="pulse-dot"></span> A place to connect</div>
         </div>
 
         {notice && (
           <div className="notice">
             <ShieldCheck size={16} />
             <span>{notice}</span>
-            <button onClick={() => setNotice("")}>
-              <X size={15} />
-            </button>
+            <button onClick={() => setNotice("")}><X size={15} /></button>
           </div>
         )}
 
@@ -1198,137 +1089,74 @@ export default function App() {
               <span className="float-tag tag-japan">🇯🇵 Japan</span>
               <span className="float-tag tag-world">✦ Worldwide</span>
             </div>
-
             <div className="auth-copy">
               <span className="eyebrow">WELCOME TO WORLDCHAT</span>
               <h2>Good conversations<br />start with hello.</h2>
-              <p>
-                Sign in to create your username, meet new people, and keep in
-                touch with friends.
-              </p>
-              <button
-                className="button button-dark google-button"
-                onClick={signIn}
-              >
+              <p>Sign in to create your username, meet new people, and keep in touch with friends.</p>
+              <button className="button button-dark google-button" onClick={signIn}>
                 <span className="google-g">G</span> Continue with Google
               </button>
-              <small>
-                By continuing, you agree to follow our community guidelines
-                and be 18 or older.
-              </small>
+              <small>By continuing, you agree to follow our community guidelines and be 18 or older.</small>
             </div>
           </section>
         ) : tab === "discover" ? (
           <div className="discover-grid">
             <section className="matching-card">
               <div className="section-heading">
-                <div>
-                  <span className="eyebrow">DISCOVER</span>
-                  <h2>Find your next connection</h2>
-                </div>
+                <div><span className="eyebrow">DISCOVER</span><h2>Find your next connection</h2></div>
                 <span className="free-tag">FREE TO USE</span>
               </div>
 
               <div className="preferences">
-                <label>
-                  WHO WOULD YOU LIKE TO MEET?
-                  <select
-                    value={gender}
-                    onChange={e => setGender(e.target.value)}
-                  >
-                    <option>Women</option>
-                    <option>Men</option>
-                    <option>Everyone</option>
+                <label>WHO WOULD YOU LIKE TO MEET?
+                  <select value={gender} onChange={e => setGender(e.target.value)}>
+                    <option>Women</option><option>Men</option><option>Everyone</option>
                   </select>
                 </label>
-
-                <label>
-                  WHERE?
-                  <select
-                    value={country}
-                    onChange={e => setCountry(e.target.value)}
-                  >
+                <label>WHERE?
+                  <select value={country} onChange={e => setCountry(e.target.value)}>
                     {countries.map(c => <option key={c}>{c}</option>)}
                   </select>
                 </label>
               </div>
 
               <div className="mode-label">CHOOSE YOUR CHAT</div>
-
               <div className="mode-switch">
-                <button
-                  className={mode === "video" ? "mode-option selected" : "mode-option"}
-                  onClick={() => setMode("video")}
-                >
-                  <Video size={19} />
-                  <span>
-                    <b>Video chat</b>
-                    <small>Face-to-face conversations</small>
-                  </span>
+                <button className={mode === "video" ? "mode-option selected" : "mode-option"}
+                  onClick={() => setMode("video")}>
+                  <Video size={19} /><span><b>Video chat</b><small>Face-to-face conversations</small></span>
                 </button>
-
-                <button
-                  className={mode === "text" ? "mode-option selected" : "mode-option"}
-                  onClick={() => setMode("text")}
-                >
-                  <MessageCircle size={19} />
-                  <span>
-                    <b>Text chat</b>
-                    <small>Start with a message</small>
-                  </span>
+                <button className={mode === "text" ? "mode-option selected" : "mode-option"}
+                  onClick={() => setMode("text")}>
+                  <MessageCircle size={19} /><span><b>Text chat</b><small>Start with a message</small></span>
                 </button>
               </div>
 
               <div className="status-panel">
                 <span className={status.startsWith("Finding") ? "status-dot searching" : "status-dot"}></span>
-                <div>
-                  <b>{status}</b>
-                  <small>
-                    {match
-                      ? "You're connected. Be kind and respectful."
-                      : "Your preferences are ready."}
-                  </small>
-                </div>
+                <div><b>{status}</b><small>{match ? "You're connected. Be kind and respectful." : "Your preferences are ready."}</small></div>
                 <span className="status-location">🌏 {country}</span>
               </div>
 
               <div className="match-actions">
-                <button
-                  className="button button-dark start-button"
-                  onClick={startMatching}
-                >
-                  <Search size={18} />
-                  {match ? "Find someone else" : "Start matching"}
+                <button className="button button-dark start-button" onClick={startMatching}>
+                  <Search size={18} /> {match ? "Find someone else" : "Start matching"}
                 </button>
-
                 {(match || status.startsWith("Finding")) && (
-                  <button
-                    className="button button-outline"
-                    onClick={stopMatching}
-                  >
-                    Stop
-                  </button>
+                  <button className="button button-outline" onClick={stopMatching}>Stop</button>
                 )}
               </div>
 
               <div className="safety-note">
                 <ShieldCheck size={16} />
-                <span>
-                  18+ only. You can leave, block, or report a conversation
-                  at any time.
-                </span>
+                <span>18+ only. You can leave, block, or report a conversation at any time.</span>
               </div>
             </section>
 
             <section className="conversation-card">
               <div className="conversation-top">
-                <div>
-                  <span className="eyebrow">YOUR CONVERSATION</span>
-                  <h3>{match ? "You're connected" : "Ready when you are"}</h3>
-                </div>
-                <span className={match ? "connection-badge connected" : "connection-badge"}>
-                  {match ? "LIVE" : "WAITING"}
-                </span>
+                <div><span className="eyebrow">YOUR CONVERSATION</span><h3>{match ? "You're connected" : "Ready when you are"}</h3></div>
+                <span className={match ? "connection-badge connected" : "connection-badge"}>{match ? "LIVE" : "WAITING"}</span>
               </div>
 
               {mode === "video" ? (
@@ -1337,50 +1165,21 @@ export default function App() {
                     <video ref={remoteVideo} autoPlay playsInline />
                     <div className="video-placeholder">
                       <div className="video-avatar"><Users size={30} /></div>
-                      <b>
-                        {match ? "Connecting video…" : "Your match will appear here"}
-                      </b>
-                      <small>
-                        {match ? "Say hello!" : "Start matching to meet someone"}
-                      </small>
+                      <b>{match ? "Connecting video…" : "Your match will appear here"}</b>
+                      <small>{match ? "Say hello!" : "Start matching to meet someone"}</small>
                     </div>
                   </div>
-
-                  <div className="local-video">
-                    <video ref={localVideo} autoPlay muted playsInline />
-                    <span>You</span>
-                  </div>
-
+                  <div className="local-video"><video ref={localVideo} autoPlay muted playsInline /><span>You</span></div>
                   <div className="video-controls">
-                    <button
-                      title="Toggle microphone"
-                      onClick={() => {
-                        setMuted(!muted);
-                        localStream.current?.getAudioTracks().forEach(
-                          t => t.enabled = muted
-                        );
-                      }}
-                    >
-                      {muted ? <MicOff size={17} /> : <Mic size={17} />}
-                    </button>
-
-                    <button
-                      title="Toggle camera"
-                      onClick={() => {
-                        setCameraOff(!cameraOff);
-                        localStream.current?.getVideoTracks().forEach(
-                          t => t.enabled = cameraOff
-                        );
-                      }}
-                    >
-                      {cameraOff ? <VideoOff size={17} /> : <Video size={17} />}
-                    </button>
-
-                    {match && (
-                      <button title="Next person" onClick={nextMatch}>
-                        <SkipForward size={17} />
-                      </button>
-                    )}
+                    <button title="Toggle microphone" onClick={() => {
+                      setMuted(!muted);
+                      localStream.current?.getAudioTracks().forEach(t => t.enabled = muted);
+                    }}>{muted ? <MicOff size={17} /> : <Mic size={17} />}</button>
+                    <button title="Toggle camera" onClick={() => {
+                      setCameraOff(!cameraOff);
+                      localStream.current?.getVideoTracks().forEach(t => t.enabled = cameraOff);
+                    }}>{cameraOff ? <VideoOff size={17} /> : <Video size={17} />}</button>
+                    {match && <button title="Next person" onClick={nextMatch}><SkipForward size={17} /></button>}
                   </div>
                 </div>
               ) : (
@@ -1388,206 +1187,102 @@ export default function App() {
                   <div className="chat-empty">
                     <div className="chat-icon"><MessageCircle size={27} /></div>
                     <b>{match ? "Say hello!" : "Your chat starts here"}</b>
-                    <span>
-                      {match
-                        ? "A new connection is ready."
-                        : "Start matching to open a conversation."}
-                    </span>
+                    <span>{match ? "A new connection is ready." : "Start matching to open a conversation."}</span>
                   </div>
-
                   <div className="message-list">
                     {messages.map((m, i) => (
-                      <div
-                        className={m.self ? "message own" : "message"}
-                        key={i}
-                      >
-                        {m.text}
-                      </div>
+                      <div className={m.self ? "message own" : "message"} key={i}>{m.text}</div>
                     ))}
                     <div ref={chatEnd} />
                   </div>
-
                   <form className="chat-compose" onSubmit={sendMessage}>
-                    <input
-                      value={draft}
-                      onChange={e => setDraft(e.target.value)}
-                      placeholder={match ? "Write a message…" : "Waiting for a match"}
-                      disabled={!match}
-                    />
-                    <button disabled={!match || !draft.trim()}>
-                      <Send size={17} />
-                    </button>
+                    <input value={draft} onChange={e => setDraft(e.target.value)}
+                      placeholder={match ? "Write a message…" : "Waiting for a match"} disabled={!match} />
+                    <button disabled={!match || !draft.trim()}><Send size={17} /></button>
                   </form>
                 </div>
               )}
 
               <div className="conversation-footer">
                 <span><ShieldCheck size={15} /> Private by design</span>
-                {match && (
-                  <button className="text-link danger" onClick={reportUser}>
-                    <Flag size={14} /> Report
-                  </button>
-                )}
+                {match && <button className="text-link danger" onClick={reportUser}><Flag size={14} /> Report</button>}
               </div>
             </section>
           </div>
         ) : tab === "friends" ? (
           <section className="content-card">
             <div className="section-heading">
-              <div>
-                <span className="eyebrow">YOUR PEOPLE</span>
-                <h2>Friends & requests</h2>
-              </div>
+              <div><span className="eyebrow">YOUR PEOPLE</span><h2>Friends & requests</h2></div>
             </div>
 
             <div className="friend-search">
               <Search size={18} />
-              <input
-                value={friendId}
-                onChange={e => setFriendId(e.target.value)}
-                placeholder="Search by WORLDCHAT username"
-              />
-              <button className="button button-dark" onClick={addFriend}>
-                <UserPlus size={16} /> Send request
-              </button>
+              <input value={friendId} onChange={e => setFriendId(e.target.value)}
+                placeholder="Search by WORLDCHAT username" />
+              <button className="button button-dark" onClick={addFriend}><UserPlus size={16} /> Send request</button>
             </div>
 
-            <h3 className="subsection-title">
-              Friend requests <span className="count">{requests.length}</span>
-            </h3>
-
-            {requests.length === 0 ? (
-              <p className="muted">No pending requests right now.</p>
-            ) : (
+            <h3 className="subsection-title">Friend requests <span className="count">{requests.length}</span></h3>
+            {requests.length === 0 ? <p className="muted">No pending requests right now.</p> :
               requests.map(r => (
                 <div className="friend-row" key={r.id}>
-                  <span className="avatar">
-                    {(r.requester_profile?.display_name || "U")[0]}
-                  </span>
+                  <span className="avatar">{(r.requester_profile?.display_name || "U")[0]}</span>
                   <div className="friend-meta">
                     <b>{r.requester_profile?.display_name || "WORLDCHAT user"}</b>
                     <small>@{r.requester_profile?.username}</small>
                   </div>
-                  <button
-                    className="button button-dark button-small"
-                    onClick={() => acceptRequest(r.id)}
-                  >
+                  <button className="button button-dark button-small" onClick={() => acceptRequest(r.id)}>
                     <Check size={15} /> Accept
                   </button>
                 </div>
               ))
-            )}
+            }
 
-            <h3 className="subsection-title">
-              Your friends <span className="count">{friends.length}</span>
-            </h3>
-
-            {friends.length === 0 ? (
-              <p className="muted">
-                Your friend list will appear here after requests are accepted.
-              </p>
-            ) : (
+            <h3 className="subsection-title">Your friends <span className="count">{friends.length}</span></h3>
+            {friends.length === 0 ? <p className="muted">Your friend list will appear here after requests are accepted.</p> :
               friends.map(f => {
-                const p = f.requester === session.user.id
-                  ? f.addressee_profile
-                  : f.requester_profile;
-
-                const otherUserId = f.requester === session.user.id
-                  ? f.addressee
-                  : f.requester;
+                const p = f.requester === session.user.id ? f.addressee_profile : f.requester_profile;
+                const otherUserId = f.requester === session.user.id ? f.addressee : f.requester;
 
                 return (
                   <div className="friend-row" key={f.id}>
-                    <span className="avatar">
-                      {(p?.display_name || "U")[0]}
-                    </span>
-
-                    <div className="friend-meta">
-                      <b>{p?.display_name}</b>
-                      <small>@{p?.username}</small>
-                    </div>
-
+                    <span className="avatar">{(p?.display_name || "U")[0]}</span>
+                    <div className="friend-meta"><b>{p?.display_name}</b><small>@{p?.username}</small></div>
                     <div className="friend-actions">
-                      <button
-                        className="button button-outline button-small"
-                        onClick={() => openPrivateChat(f)}
-                      >
+                      <button className="button button-outline button-small" onClick={() => openPrivateChat(f)}>
                         <MessageCircle size={15} /> Message
                       </button>
-
-                      <button
-                        className="button button-outline button-small"
-                        title="Voice call"
-                        onClick={() => startFriendCall({
-                          id: otherUserId,
-                          display_name: p?.display_name,
-                          username: p?.username
-                        }, "audio")}
-                      >
+                      <button className="button button-outline button-small" title="Voice call"
+                        onClick={() => startFriendCall({ id: otherUserId, display_name: p?.display_name, username: p?.username }, "audio")}>
                         <Phone size={15} /> Voice
                       </button>
-
-                      <button
-                        className="button button-dark button-small"
-                        title="Video call"
-                        onClick={() => startFriendCall({
-                          id: otherUserId,
-                          display_name: p?.display_name,
-                          username: p?.username
-                        }, "video")}
-                      >
+                      <button className="button button-dark button-small" title="Video call"
+                        onClick={() => startFriendCall({ id: otherUserId, display_name: p?.display_name, username: p?.username }, "video")}>
                         <Video size={15} /> Video
                       </button>
                     </div>
                   </div>
                 );
               })
-            )}
+            }
 
             {selectedFriend && (
               <div className="content-card">
                 <div className="section-heading">
-                  <div>
-                    <span className="eyebrow">PRIVATE CHAT</span>
-                    <h2>{selectedFriend.display_name}</h2>
-                    <small>@{selectedFriend.username}</small>
-                  </div>
-
-                  <button
-                    className="button button-outline"
-                    onClick={() => setSelectedFriend(null)}
-                  >
-                    Close
-                  </button>
+                  <div><span className="eyebrow">PRIVATE CHAT</span><h2>{selectedFriend.display_name}</h2><small>@{selectedFriend.username}</small></div>
+                  <button className="button button-outline" onClick={() => setSelectedFriend(null)}>Close</button>
                 </div>
-
                 <div className="message-list">
                   {privateMessages.map(m => (
-                    <div
-                      key={m.id}
-                      className={
-                        m.sender_id === session.user.id
-                          ? "message own"
-                          : "message"
-                      }
-                    >
+                    <div key={m.id} className={m.sender_id === session.user.id ? "message own" : "message"}>
                       {m.message}
                     </div>
                   ))}
                 </div>
-
-                <form
-                  className="chat-compose"
-                  onSubmit={sendPrivateMessage}
-                >
-                  <input
-                    value={privateDraft}
-                    onChange={e => setPrivateDraft(e.target.value)}
-                    placeholder="Write a private message..."
-                  />
-                  <button disabled={!privateDraft.trim()}>
-                    <Send size={17} />
-                  </button>
+                <form className="chat-compose" onSubmit={sendPrivateMessage}>
+                  <input value={privateDraft} onChange={e => setPrivateDraft(e.target.value)}
+                    placeholder="Write a private message..." />
+                  <button disabled={!privateDraft.trim()}><Send size={17} /></button>
                 </form>
               </div>
             )}
@@ -1595,137 +1290,62 @@ export default function App() {
         ) : (
           <section className="content-card profile-card">
             <div className="section-heading">
-              <div>
-                <span className="eyebrow">YOUR ACCOUNT</span>
-                <h2>Your profile</h2>
-              </div>
+              <div><span className="eyebrow">YOUR ACCOUNT</span><h2>Your profile</h2></div>
             </div>
-
             <form onSubmit={saveProfile} className="profile-form">
-              <label>
-                Display name
-                <input
-                  value={profile.display_name || ""}
-                  onChange={e => setProfile({
-                    ...profile,
-                    display_name: e.target.value
-                  })}
-                  placeholder="How should people see you?"
-                />
+              <label>Display name
+                <input value={profile.display_name || ""} onChange={e => setProfile({ ...profile, display_name: e.target.value })}
+                  placeholder="How should people see you?" />
               </label>
-
-              <label>
-                Unique username
-                <input
-                  value={profile.username || ""}
-                  onChange={e => setProfile({
-                    ...profile,
-                    username: e.target.value.replace(/[^a-z0-9_]/gi, "")
-                  })}
-                  placeholder="your_username"
-                />
+              <label>Unique username
+                <input value={profile.username || ""} onChange={e => setProfile({ ...profile, username: e.target.value.replace(/[^a-z0-9_]/gi, "") })}
+                  placeholder="your_username" />
               </label>
-
-              <label>
-                Gender (for matching)
-                <select
-                  value={profile.gender || "Woman"}
-                  onChange={e => setProfile({
-                    ...profile,
-                    gender: e.target.value
-                  })}
-                >
-                  <option>Woman</option>
-                  <option>Man</option>
-                  <option>Non-binary</option>
-                  <option>Prefer not to say</option>
+              <label>Gender (for matching)
+                <select value={profile.gender || "Woman"} onChange={e => setProfile({ ...profile, gender: e.target.value })}>
+                  <option>Woman</option><option>Man</option><option>Non-binary</option><option>Prefer not to say</option>
                 </select>
               </label>
-
-              <label>
-                Country
-                <select
-                  value={profile.country || "Japan"}
-                  onChange={e => setProfile({
-                    ...profile,
-                    country: e.target.value
-                  })}
-                >
-                  {countries.filter(c => c !== "Worldwide").map(c => (
-                    <option key={c}>{c}</option>
-                  ))}
+              <label>Country
+                <select value={profile.country || "Japan"} onChange={e => setProfile({ ...profile, country: e.target.value })}>
+                  {countries.filter(c => c !== "Worldwide").map(c => <option key={c}>{c}</option>)}
                 </select>
               </label>
-
-              <button className="button button-dark" type="submit">
-                Save profile
-              </button>
+              <button className="button button-dark" type="submit">Save profile</button>
             </form>
 
             <div className="profile-id">
-              <div>
-                <small>YOUR WORLDCHAT ID</small>
-                <b>@{profile.username || "choose_a_username"}</b>
-              </div>
-
-              <button
-                className="icon-button"
-                onClick={() => {
-                  navigator.clipboard?.writeText(
-                    "@" + (profile.username || "")
-                  );
-                  setNotice("Username copied.");
-                }}
-              >
-                <Copy size={17} />
-              </button>
+              <div><small>YOUR WORLDCHAT ID</small><b>@{profile.username || "choose_a_username"}</b></div>
+              <button className="icon-button" onClick={() => {
+                navigator.clipboard?.writeText("@" + (profile.username || ""));
+                setNotice("Username copied.");
+              }}><Copy size={17} /></button>
             </div>
           </section>
         )}
 
         {incomingCall && (
-          <div
-            className="call-overlay"
-            style={{
-              position: "fixed",
-              inset: 0,
-              zIndex: 1000,
-              background: "rgba(8, 12, 24, 0.78)",
-              display: "grid",
-              placeItems: "center",
-              padding: 20
-            }}
-          >
-            <div
-              className="call-dialog"
-              style={{
-                width: "min(440px, 100%)",
-                background: "white",
-                color: "#172033",
-                borderRadius: 18,
-                padding: 24,
-                boxShadow: "0 20px 70px rgba(0,0,0,.3)"
-              }}
-            >
+          <div className="call-overlay" style={{
+            position: "fixed", inset: 0, zIndex: 1000,
+            background: "rgba(8, 12, 24, 0.78)", display: "grid",
+            placeItems: "center", padding: 20
+          }}>
+            <div className="call-dialog" style={{
+              width: "min(440px, 100%)", background: "white",
+              color: "#172033", borderRadius: 18, padding: 24,
+              boxShadow: "0 20px 70px rgba(0,0,0,.3)"
+            }}>
               <span className="eyebrow">
                 INCOMING {incomingCall.callType === "audio" ? "VOICE" : "VIDEO"} CALL
               </span>
               <h2>WORLDCHAT friend is calling</h2>
               <p>Would you like to answer?</p>
-
-              <div
-                className="call-dialog-actions"
-                style={{
-                  display: "flex",
-                  flexWrap: "wrap",
-                  gap: 10,
-                  marginTop: 20
-                }}
-              >
+              <div className="call-dialog-actions" style={{
+                display: "flex", flexWrap: "wrap", gap: 10, marginTop: 20
+              }}>
                 <button className="button button-dark" onClick={acceptFriendCall}>
                   <Phone size={16} /> Accept
                 </button>
-
                 <button className="button button-outline" onClick={declineFriendCall}>
                   <X size={16} /> Decline
                 </button>
@@ -1735,36 +1355,19 @@ export default function App() {
         )}
 
         {friendCall && (
-          <div
-            className="call-overlay"
-            style={{
-              position: "fixed",
-              inset: 0,
-              zIndex: 1000,
-              background: "rgba(8, 12, 24, 0.86)",
-              display: "grid",
-              placeItems: "center",
-              padding: 20
-            }}
-          >
-            <div
-              className="call-dialog active-call-dialog"
-              style={{
-                width: "min(760px, 100%)",
-                maxHeight: "90vh",
-                overflowY: "auto",
-                background: "white",
-                color: "#172033",
-                borderRadius: 18,
-                padding: 24,
-                boxShadow: "0 20px 70px rgba(0,0,0,.3)"
-              }}
-            >
+          <div className="call-overlay" style={{
+            position: "fixed", inset: 0, zIndex: 1000,
+            background: "rgba(8, 12, 24, 0.86)", display: "grid",
+            placeItems: "center", padding: 20
+          }}>
+            <div className="call-dialog active-call-dialog" style={{
+              width: "min(760px, 100%)", maxHeight: "90vh",
+              overflowY: "auto", background: "white", color: "#172033",
+              borderRadius: 18, padding: 24, boxShadow: "0 20px 70px rgba(0,0,0,.3)"
+            }}>
               <div className="section-heading">
                 <div>
-                  <span className="eyebrow">
-                    PRIVATE {friendCall.callType === "audio" ? "VOICE" : "VIDEO"} CALL
-                  </span>
+                  <span className="eyebrow">PRIVATE {friendCall.callType === "audio" ? "VOICE" : "VIDEO"} CALL</span>
                   <h2>{friendCall.displayName}</h2>
                   <small>{friendCall.status}</small>
                 </div>
@@ -1774,115 +1377,56 @@ export default function App() {
               </div>
 
               {friendCall.callType === "video" ? (
-                <div
-                  className="friend-call-videos"
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "2fr 1fr",
-                    gap: 10
-                  }}
-                >
-                  <video
-                    ref={friendRemoteVideo}
-                    autoPlay
-                    playsInline
-                    style={{
-                      width: "100%",
-                      minHeight: 220,
-                      background: "#111827",
-                      borderRadius: 12,
-                      objectFit: "cover"
-                    }}
-                  />
-
-                  <video
-                    ref={friendLocalVideo}
-                    autoPlay
-                    muted
-                    playsInline
-                    className="friend-local-call-video"
-                    style={{
-                      width: "100%",
-                      minHeight: 140,
-                      background: "#111827",
-                      borderRadius: 12,
-                      objectFit: "cover"
-                    }}
-                  />
+                <div className="friend-call-videos" style={{
+                  display: "grid", gridTemplateColumns: "2fr 1fr", gap: 10
+                }}>
+                  <video ref={friendRemoteVideo} autoPlay playsInline style={{
+                    width: "100%", minHeight: 220, background: "#111827",
+                    borderRadius: 12, objectFit: "cover"
+                  }} />
+                  <video ref={friendLocalVideo} autoPlay muted playsInline
+                    className="friend-local-call-video" style={{
+                      width: "100%", minHeight: 140, background: "#111827",
+                      borderRadius: 12, objectFit: "cover"
+                    }} />
                 </div>
               ) : (
-                <div
-                  className="friend-audio-call"
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    alignItems: "center",
-                    gap: 12,
-                    padding: 36,
-                    background: "#f2f5fa",
-                    borderRadius: 14
-                  }}
-                >
-                  <Phone size={34} />
-                  <b>Voice call</b>
+                <div className="friend-audio-call" style={{
+                  display: "flex", flexDirection: "column", alignItems: "center",
+                  gap: 12, padding: 36, background: "#f2f5fa", borderRadius: 14
+                }}>
+                  <Phone size={34} /><b>Voice call</b>
                   <span>Keep talking and enjoy your conversation.</span>
                   <audio ref={friendRemoteAudio} autoPlay />
-                  <video
-                    ref={friendLocalVideo}
-                    autoPlay
-                    muted
-                    playsInline
-                    style={{
-                      width: 1,
-                      height: 1,
-                      opacity: 0,
-                      position: "absolute"
-                    }}
-                  />
+                  <video ref={friendLocalVideo} autoPlay muted playsInline style={{
+                    width: 1, height: 1, opacity: 0, position: "absolute"
+                  }} />
                 </div>
               )}
 
-              <div
-                className="call-dialog-actions"
-                style={{
-                  display: "flex",
-                  flexWrap: "wrap",
-                  gap: 10,
-                  marginTop: 20
-                }}
-              >
-                <button
-                  className="button button-outline"
-                  onClick={() => {
-                    const next = !friendCallMuted;
-                    setFriendCallMuted(next);
-                    friendLocalStream.current?.getAudioTracks().forEach(
-                      track => {
-                        track.enabled = !next;
-                      }
-                    );
-                  }}
-                >
+              <div className="call-dialog-actions" style={{
+                display: "flex", flexWrap: "wrap", gap: 10, marginTop: 20
+              }}>
+                <button className="button button-outline" onClick={() => {
+                  const next = !friendCallMuted;
+                  setFriendCallMuted(next);
+                  friendLocalStream.current?.getAudioTracks().forEach(track => {
+                    track.enabled = !next;
+                  });
+                }}>
                   {friendCallMuted ? <MicOff size={16} /> : <Mic size={16} />}
                   {friendCallMuted ? "Unmute" : "Mute"}
                 </button>
 
                 {friendCall.callType === "video" && (
-                  <button
-                    className="button button-outline"
-                    onClick={() => {
-                      const next = !friendCameraOff;
-                      setFriendCameraOff(next);
-                      friendLocalStream.current?.getVideoTracks().forEach(
-                        track => {
-                          track.enabled = !next;
-                        }
-                      );
-                    }}
-                  >
-                    {friendCameraOff
-                      ? <VideoOff size={16} />
-                      : <Video size={16} />}
+                  <button className="button button-outline" onClick={() => {
+                    const next = !friendCameraOff;
+                    setFriendCameraOff(next);
+                    friendLocalStream.current?.getVideoTracks().forEach(track => {
+                      track.enabled = !next;
+                    });
+                  }}>
+                    {friendCameraOff ? <VideoOff size={16} /> : <Video size={16} />}
                     {friendCameraOff ? "Camera on" : "Camera off"}
                   </button>
                 )}
