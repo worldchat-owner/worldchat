@@ -29,6 +29,9 @@ export default function App() {
   const [friendId, setFriendId] = useState("");
   const [friends, setFriends] = useState([]);
   const [requests, setRequests] = useState([]);
+  const [selectedFriend, setSelectedFriend] = useState(null);
+const [privateMessages, setPrivateMessages] = useState([]);
+const [privateDraft, setPrivateDraft] = useState("");
   const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(false);
   const [muted, setMuted] = useState(false);
@@ -95,6 +98,36 @@ export default function App() {
   }, [session, mode]);
 
   useEffect(() => { chatEnd.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
+
+
+  useEffect(() => {
+    if (!session || !selectedFriend || !supabase) return;
+
+    const channel = supabase
+      .channel(`private-messages-${session.user.id}-${selectedFriend.id}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "private_messages",
+          filter: `sender_id=eq.${selectedFriend.id}`,
+        },
+        (payload) => {
+          setPrivateMessages((old) => {
+            if (old.some((message) => message.id === payload.new.id)) {
+              return old;
+            }
+            return [...old, payload.new];
+          });
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [session, selectedFriend]);
 
   async function loadProfile() {
     const { data } = await supabase.from("profiles").select("*").eq("id", session.user.id).maybeSingle();
@@ -183,6 +216,66 @@ export default function App() {
     const { data } = await supabase.from("friendships").select("id, requester, requester_profile:profiles!friendships_requester_fkey(username,display_name)").eq("addressee", session.user.id).eq("status", "pending");
     setRequests(data || []);
   }
+  async function openPrivateChat(friend) {
+  const friendProfile =
+    friend.requester === session.user.id
+      ? friend.addressee_profile
+      : friend.requester_profile;
+
+  const friendUserId =
+    friend.requester === session.user.id
+      ? friend.addressee
+      : friend.requester;
+
+  setSelectedFriend({
+    id: friendUserId,
+    username: friendProfile.username,
+    display_name: friendProfile.display_name
+  });
+
+  setPrivateMessages([]);
+
+  const { data, error } = await supabase
+    .from("private_messages")
+    .select("*")
+    .or(
+      `and(sender_id.eq.${session.user.id},recipient_id.eq.${friendUserId}),and(sender_id.eq.${friendUserId},recipient_id.eq.${session.user.id})`
+    )
+    .order("created_at", { ascending: true });
+
+  if (error) {
+    setNotice("Could not load private messages: " + error.message);
+    return;
+  }
+
+  setPrivateMessages(data || []);
+}
+
+async function sendPrivateMessage(e) {
+  e?.preventDefault();
+
+  const body = privateDraft.trim();
+  if (!body || !selectedFriend) return;
+
+  const { data, error } = await supabase
+    .from("private_messages")
+    .insert({
+      sender_id: session.user.id,
+      recipient_id: selectedFriend.id,
+      message: body
+    })
+    .select()
+    .single();
+
+  if (error) {
+    setNotice("Message couldn't be sent: " + error.message);
+    return;
+  }
+
+  setPrivateMessages(old => [...old, data]);
+  setPrivateDraft("");
+}
+
   async function addFriend() {
     const id = friendId.trim().replace(/^@/, "").toLowerCase();
     if (!id) return;
@@ -262,7 +355,58 @@ export default function App() {
         <h3 className="subsection-title">Friend requests <span className="count">{requests.length}</span></h3>
         {requests.length===0 ? <p className="muted">No pending requests right now.</p> : requests.map(r=><div className="friend-row" key={r.id}><span className="avatar">{(r.requester_profile?.display_name||"U")[0]}</span><div className="friend-meta"><b>{r.requester_profile?.display_name||"WORLDCHAT user"}</b><small>@{r.requester_profile?.username}</small></div><button className="button button-dark button-small" onClick={()=>acceptRequest(r.id)}><Check size={15}/> Accept</button></div>)}
         <h3 className="subsection-title">Your friends <span className="count">{friends.length}</span></h3>
-        {friends.length===0 ? <p className="muted">Your friend list will appear here after requests are accepted.</p> : friends.map(f=>{const p=f.requester===session.user.id?f.addressee_profile:f.requester_profile;return <div className="friend-row" key={f.id}><span className="avatar">{(p?.display_name||"U")[0]}</span><div className="friend-meta"><b>{p?.display_name}</b><small>@{p?.username}</small></div><span className="friend-status">Friend</span></div>})}
+        {friends.length===0 ? <p className="muted">Your friend list will appear here after requests are accepted.</p> : friends.map(f=>{const p=f.requester===session.user.id?f.addressee_profile:f.requester_profile;return <div className="friend-row" key={f.id}><span className="avatar">{(p?.display_name||"U")[0]}</span><div className="friend-meta"><b>{p?.display_name}</b><small>@{p?.username}</small></div><button
+  className="button button-dark button-small"
+  onClick={() => openPrivateChat(f)}
+>
+  <MessageCircle size={15} /> Message
+</button></div>})}
+    
+{selectedFriend && (
+  <div className="content-card">
+    <div className="section-heading">
+      <div>
+        <span className="eyebrow">PRIVATE CHAT</span>
+        <h2>{selectedFriend.display_name}</h2>
+        <small>@{selectedFriend.username}</small>
+      </div>
+      <button
+        className="button button-outline"
+        onClick={() => setSelectedFriend(null)}
+      >
+        Close
+      </button>
+    </div>
+
+    <div className="message-list">
+      {privateMessages.map((m) => (
+        <div
+          key={m.id}
+          className={
+            m.sender_id === session.user.id
+              ? "message own"
+              : "message"
+          }
+        >
+          {m.message}
+        </div>
+      ))}
+    </div>
+
+    <form className="chat-compose" onSubmit={sendPrivateMessage}>
+      <input
+        value={privateDraft}
+        onChange={(e) => setPrivateDraft(e.target.value)}
+        placeholder="Write a private message..."
+      />
+      <button disabled={!privateDraft.trim()}>
+        <Send size={17} />
+      </button>
+    </form>
+  </div>
+)}
+
+
       </section> : <section className="content-card profile-card">
         <div className="section-heading"><div><span className="eyebrow">YOUR ACCOUNT</span><h2>Your profile</h2></div></div>
         <form onSubmit={saveProfile} className="profile-form"><label>Display name<input value={profile.display_name||""} onChange={e=>setProfile({...profile,display_name:e.target.value})} placeholder="How should people see you?"/></label><label>Unique username<input value={profile.username||""} onChange={e=>setProfile({...profile,username:e.target.value.replace(/[^a-z0-9_]/gi,"")})} placeholder="your_username"/></label><label>Gender (for matching)<select value={profile.gender||"Woman"} onChange={e=>setProfile({...profile,gender:e.target.value})}><option>Woman</option><option>Man</option><option>Non-binary</option><option>Prefer not to say</option></select></label><label>Country<select value={profile.country||"Japan"} onChange={e=>setProfile({...profile,country:e.target.value})}>{countries.filter(c=>c!=="Worldwide").map(c=><option key={c}>{c}</option>)}</select></label><button className="button button-dark" type="submit">Save profile</button></form>
