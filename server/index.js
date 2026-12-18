@@ -160,7 +160,6 @@ async function verifyRequestUser(req) {
   return verifySupabaseUser(token);
 }
 
-// FIXED: Include both apikey and Authorization headers.
 function adminHeaders(extra = {}) {
   if (!SUPABASE_SERVICE_ROLE_KEY) {
     throw new Error("SUPABASE_SERVICE_ROLE_KEY is missing.");
@@ -454,6 +453,7 @@ app.post("/push/message", async (req, res) => {
     await sendPushToUser(recipientId, {
       title: "WORLDCHAT",
       body: "You received a new private message.",
+      type: "message",
       url: "/?tab=friends",
       tag: `message-${user.id}`
     });
@@ -682,9 +682,15 @@ io.on("connection", socket => {
           callType
         });
       } else {
+        // Send a push notification containing the pending call ID.
+        // The service worker uses this ID when the recipient clicks Answer.
         await sendPushToUser(toUserId, {
-          title: callType === "video" ? "Incoming video call" : "Incoming voice call",
-          body: "A WORLDCHAT friend is calling you. Open WORLDCHAT to respond.",
+          title: callType === "video"
+            ? "Incoming video call"
+            : "Incoming voice call",
+          body: "A WORLDCHAT friend is calling you. Tap Answer to respond.",
+          type: "call",
+          callId: pending.id,
           url: "/?tab=friends",
           tag: `call-${pending.id}`
         });
