@@ -64,7 +64,6 @@ export default function App() {
   const [friendCall, setFriendCall] = useState(null);
   const [friendCallMuted, setFriendCallMuted] = useState(false);
   const [friendCameraOff, setFriendCameraOff] = useState(false);
-
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
   const [notificationLoading, setNotificationLoading] = useState(false);
 
@@ -85,6 +84,10 @@ export default function App() {
   const matchStateRef = useRef(null);
   const friendCallStateRef = useRef(null);
   const incomingCallStateRef = useRef(null);
+
+  // Keep the latest chat mode without reconnecting the socket.
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
 
   const notificationCallIdRef = useRef(
     new URLSearchParams(window.location.search).get("callId")
@@ -130,7 +133,7 @@ export default function App() {
     loadRequests();
   }, [session]);
 
-  // Check push notification status.
+  // Check and re-sync the existing push subscription after sign-in.
   useEffect(() => {
     if (!session || !("serviceWorker" in navigator)) {
       setNotificationsEnabled(false);
@@ -141,18 +144,39 @@ export default function App() {
 
     async function checkNotificationStatus() {
       try {
+        await navigator.serviceWorker.ready;
         const registration = await navigator.serviceWorker.getRegistration("/");
-        if (!registration) return;
+
+        if (!registration) {
+          if (!cancelled) setNotificationsEnabled(false);
+          return;
+        }
 
         const subscription = await registration.pushManager.getSubscription();
 
-        if (!cancelled) {
-          setNotificationsEnabled(
-            !!subscription && Notification.permission === "granted"
-          );
+        if (!subscription || Notification.permission !== "granted") {
+          if (!cancelled) setNotificationsEnabled(false);
+          return;
         }
+
+        const response = await fetch(`${signalUrl}/push/subscribe`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.access_token}`
+          },
+          body: JSON.stringify({ subscription })
+        });
+
+        if (!response.ok) {
+          const result = await response.json().catch(() => ({}));
+          throw new Error(result.error || "Could not sync notification subscription.");
+        }
+
+        if (!cancelled) setNotificationsEnabled(true);
       } catch (error) {
-        console.error("Notification status check:", error);
+        console.error("Notification status check/sync:", error);
+        if (!cancelled) setNotificationsEnabled(false);
       }
     }
 
@@ -229,6 +253,7 @@ export default function App() {
   }
 
   // Socket connection and calling.
+  // IMPORTANT: This effect depends only on session, not mode.
   useEffect(() => {
     if (!session || !supabase) return;
 
@@ -256,7 +281,10 @@ export default function App() {
       setMatch(payload);
       setStatus("Partner found");
       setMessages([]);
-      if (mode === "video") await prepareVideo(payload.initiator);
+
+      if (modeRef.current === "video") {
+        await prepareVideo(payload.initiator);
+      }
     });
 
     socket.on("peer-left", () => {
@@ -437,6 +465,7 @@ export default function App() {
 
       try {
         const ice = new RTCIceCandidate(candidate);
+
         if (friendPeer.current?.remoteDescription) {
           await friendPeer.current.addIceCandidate(ice);
         } else {
@@ -470,7 +499,7 @@ export default function App() {
       closePeer();
       cleanupFriendCall(false);
     };
-  }, [session, mode]);
+  }, [session]);
 
   useEffect(() => {
     chatEnd.current?.scrollIntoView({ behavior: "smooth" });
@@ -556,6 +585,7 @@ export default function App() {
       });
 
     setNotice(error ? error.message : "Profile saved.");
+
     if (!error) setProfile(p => ({ ...p, username: clean }));
   }
 
@@ -636,6 +666,7 @@ export default function App() {
         await peer.current.setRemoteDescription(
           new RTCSessionDescription(pendingOffer.current)
         );
+
         const answer = await peer.current.createAnswer();
         await peer.current.setLocalDescription(answer);
         socketRef.current?.emit("webrtc-answer", { answer });
@@ -683,13 +714,16 @@ export default function App() {
     socketRef.current?.emit("leave-match");
     closePeer();
     setMatch(null);
+    setMessages([]);
     setStatus("Ready when you are");
   }
 
   function sendMessage(e) {
     e?.preventDefault();
     const body = draft.trim();
+
     if (!body || !match) return;
+
     socketRef.current?.emit("chat-message", { text: body });
     setDraft("");
   }
@@ -713,8 +747,14 @@ export default function App() {
 
     pc.ontrack = event => {
       const stream = event.streams[0];
-      if (friendRemoteVideo.current) friendRemoteVideo.current.srcObject = stream;
-      if (friendRemoteAudio.current) friendRemoteAudio.current.srcObject = stream;
+
+      if (friendRemoteVideo.current) {
+        friendRemoteVideo.current.srcObject = stream;
+      }
+
+      if (friendRemoteAudio.current) {
+        friendRemoteAudio.current.srcObject = stream;
+      }
     };
 
     pc.onicecandidate = event => {
@@ -815,6 +855,7 @@ export default function App() {
         fromUserId: incomingCall.fromUserId
       });
     }
+
     setIncomingCall(null);
   }
 
@@ -900,7 +941,9 @@ export default function App() {
 
   async function sendPrivateMessage(e) {
     e?.preventDefault();
+
     const body = privateDraft.trim();
+
     if (!body || !selectedFriend || !session) return;
 
     const { data, error } = await supabase
@@ -942,6 +985,7 @@ export default function App() {
 
   async function addFriend() {
     const id = friendId.trim().replace(/^@/, "").toLowerCase();
+
     if (!id) return;
 
     const { data: person, error: findError } = await supabase
@@ -950,8 +994,13 @@ export default function App() {
       .eq("username", id)
       .maybeSingle();
 
-    if (findError || !person) return setNotice("We couldn't find that username.");
-    if (person.id === session.user.id) return setNotice("You can't add yourself.");
+    if (findError || !person) {
+      return setNotice("We couldn't find that username.");
+    }
+
+    if (person.id === session.user.id) {
+      return setNotice("You can't add yourself.");
+    }
 
     const { error } = await supabase
       .from("friendships")
