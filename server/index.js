@@ -263,7 +263,10 @@ async function removePushSubscription(endpoint) {
 }
 
 async function sendPushToUser(userId, payload) {
-  if (!pushReady || !SUPABASE_SERVICE_ROLE_KEY) return;
+  if (!pushReady || !SUPABASE_SERVICE_ROLE_KEY) {
+    console.warn("Push skipped: Web Push or Supabase service role is not configured.");
+    return;
+  }
 
   const params = new URLSearchParams({
     select: "subscription,endpoint",
@@ -364,11 +367,16 @@ app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     service: "WORLDCHAT signaling",
-    push: pushReady
+    push: pushReady,
+    supabase: Boolean(
+      SUPABASE_URL &&
+      SUPABASE_ANON_KEY &&
+      SUPABASE_SERVICE_ROLE_KEY
+    )
   });
 });
 
-// Save this browser's push subscription
+// Save push subscription
 app.post("/push/subscribe", async (req, res) => {
   try {
     const user = await verifyRequestUser(req);
@@ -378,7 +386,6 @@ app.post("/push/subscribe", async (req, res) => {
     }
 
     await savePushSubscription(user.id, req.body?.subscription);
-
     res.json({ ok: true });
   } catch (error) {
     console.error("Push subscription error:", error.message);
@@ -386,7 +393,7 @@ app.post("/push/subscribe", async (req, res) => {
   }
 });
 
-// Remove this browser's push subscription
+// Remove push subscription
 app.delete("/push/subscribe", async (req, res) => {
   try {
     const user = await verifyRequestUser(req);
@@ -421,7 +428,7 @@ app.delete("/push/subscribe", async (req, res) => {
   }
 });
 
-// Notify a friend about a new private message
+// Private message push
 app.post("/push/message", async (req, res) => {
   try {
     const user = await verifyRequestUser(req);
@@ -432,9 +439,12 @@ app.post("/push/message", async (req, res) => {
 
     const recipientId = req.body?.recipientId;
 
+    const uuidPattern =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
     if (
       typeof recipientId !== "string" ||
-      !/^[0-9a-f-]{36}$/i.test(recipientId) ||
+      !uuidPattern.test(recipientId) ||
       recipientId === user.id
     ) {
       return res.status(400).json({ error: "Invalid recipient." });
@@ -447,7 +457,9 @@ app.post("/push/message", async (req, res) => {
     );
 
     if (!accepted) {
-      return res.status(403).json({ error: "You can only message accepted friends." });
+      return res.status(403).json({
+        error: "You can only message accepted friends."
+      });
     }
 
     await sendPushToUser(recipientId, {
@@ -465,10 +477,10 @@ app.post("/push/message", async (req, res) => {
   }
 });
 
-// Random chat and friend calling sockets
+// Socket connections
 io.on("connection", socket => {
 
-  // Verify and register logged-in WORLDCHAT users
+  // Register logged-in users
   socket.on("register-user", async ({ accessToken } = {}) => {
     if (
       typeof accessToken !== "string" ||
@@ -499,17 +511,23 @@ io.on("connection", socket => {
       }
 
       onlineUsers.get(user.id).add(socket.id);
-
       socket.emit("user-registered");
 
-      // Restore pending calls when the recipient comes back online
       const pendingCalls = await getPendingCalls(user.id);
 
       for (const call of pendingCalls) {
+        if (!onlineUsers.has(call.caller_id)) continue;
+
+        const existingForUser = activeCalls.get(user.id);
+        const existingForCaller = activeCalls.get(call.caller_id);
+
+        const sameCall =
+          existingForUser === call.caller_id &&
+          existingForCaller === user.id;
+
         if (
-          !onlineUsers.has(call.caller_id) ||
-          activeCalls.has(user.id) ||
-          activeCalls.has(call.caller_id)
+          (existingForUser && !sameCall) ||
+          (existingForCaller && !sameCall)
         ) {
           continue;
         }
@@ -530,7 +548,7 @@ io.on("connection", socket => {
     }
   });
 
-  // Random chat matching
+  // Random matching
   socket.on("join-queue", (prefs = {}) => {
     removeFromQueue(socket.id);
     endMatch(socket.id);
@@ -560,7 +578,6 @@ io.on("connection", socket => {
     }
 
     const [other] = waiting.splice(index, 1);
-
     partners.set(socket.id, other.id);
     partners.set(other.id, socket.id);
 
@@ -602,7 +619,7 @@ io.on("connection", socket => {
     });
   });
 
-  // Random-chat WebRTC signaling
+  // Random WebRTC signaling
   for (const event of [
     "webrtc-offer",
     "webrtc-answer",
@@ -611,15 +628,13 @@ io.on("connection", socket => {
     socket.on(event, payload => {
       const partnerId = partners.get(socket.id);
 
-      if (!partnerId || !payload || typeof payload !== "object") {
-        return;
-      }
+      if (!partnerId || !payload || typeof payload !== "object") return;
 
       io.to(partnerId).emit(event, payload);
     });
   }
 
-  // Start a private friend call, including when the friend is offline
+  // Friend call request
   socket.on("friend-call-request", async ({ toUserId, callType } = {}) => {
     const userId = socket.data.worldchatUserId;
     const accessToken = socket.data.accessToken;
@@ -629,9 +644,12 @@ io.on("connection", socket => {
       return;
     }
 
+    const uuidPattern =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
     if (
       typeof toUserId !== "string" ||
-      !/^[0-9a-f-]{36}$/i.test(toUserId) ||
+      !uuidPattern.test(toUserId) ||
       toUserId === userId
     ) {
       socket.emit("friend-call-error", "Invalid friend.");
@@ -667,40 +685,33 @@ io.on("connection", socket => {
 
       const pending = await createPendingCall(userId, toUserId, callType);
 
-      if (onlineUsers.has(toUserId)) {
-        activeCalls.set(userId, toUserId);
-        activeCalls.set(toUserId, userId);
+      activeCalls.set(userId, toUserId);
+      activeCalls.set(toUserId, userId);
 
+      if (onlineUsers.has(toUserId)) {
         emitToUser(toUserId, "incoming-friend-call", {
           fromUserId: userId,
           callType,
           pendingCallId: pending.id
         });
-
-        socket.emit("friend-call-ringing", {
-          toUserId,
-          callType
-        });
-      } else {
-        // Send a push notification containing the pending call ID.
-        // The service worker uses this ID when the recipient clicks Answer.
-        await sendPushToUser(toUserId, {
-          title: callType === "video"
-            ? "Incoming video call"
-            : "Incoming voice call",
-          body: "A WORLDCHAT friend is calling you. Tap Answer to respond.",
-          type: "call",
-          callId: pending.id,
-          url: "/?tab=friends",
-          tag: `call-${pending.id}`
-        });
-
-        socket.emit("friend-call-ringing", {
-          toUserId,
-          callType,
-          offline: true
-        });
       }
+
+      await sendPushToUser(toUserId, {
+        title: callType === "video"
+          ? "Incoming video call"
+          : "Incoming voice call",
+        body: "A WORLDCHAT friend is calling you. Tap to open WORLDCHAT.",
+        type: "call",
+        callId: pending.id,
+        url: "/?tab=friends",
+        tag: `call-${pending.id}`
+      });
+
+      socket.emit("friend-call-ringing", {
+        toUserId,
+        callType,
+        offline: !onlineUsers.has(toUserId)
+      });
 
     } catch (error) {
       console.error("Friend call error:", error.message);
@@ -708,7 +719,7 @@ io.on("connection", socket => {
     }
   });
 
-  // Accept a friend call
+  // Accept call
   socket.on("friend-call-accept", async ({ fromUserId } = {}) => {
     const userId = socket.data.worldchatUserId;
 
@@ -719,11 +730,10 @@ io.on("connection", socket => {
     ) return;
 
     await updatePendingCall(fromUserId, userId, "accepted");
-
     emitToUser(fromUserId, "friend-call-accepted", { userId });
   });
 
-  // Decline a friend call
+  // Decline call
   socket.on("friend-call-decline", async ({ fromUserId } = {}) => {
     const userId = socket.data.worldchatUserId;
 
@@ -734,13 +744,11 @@ io.on("connection", socket => {
     ) return;
 
     await updatePendingCall(fromUserId, userId, "declined");
-
     finishFriendCall(userId, false);
-
     emitToUser(fromUserId, "friend-call-declined", { userId });
   });
 
-  // Private friend WebRTC signaling
+  // Friend WebRTC signaling
   for (const event of [
     "friend-webrtc-offer",
     "friend-webrtc-answer",
@@ -749,15 +757,11 @@ io.on("connection", socket => {
     socket.on(event, payload => {
       const userId = socket.data.worldchatUserId;
 
-      if (!userId || !payload || typeof payload !== "object") {
-        return;
-      }
+      if (!userId || !payload || typeof payload !== "object") return;
 
       const otherId = activeCalls.get(userId);
 
-      if (!otherId || !areUsersInCall(userId, otherId)) {
-        return;
-      }
+      if (!otherId || !areUsersInCall(userId, otherId)) return;
 
       emitToUser(otherId, event, {
         ...payload,
@@ -766,7 +770,7 @@ io.on("connection", socket => {
     });
   }
 
-  // End a private friend call
+  // End call
   socket.on("friend-call-end", async () => {
     const userId = socket.data.worldchatUserId;
     if (!userId) return;
@@ -781,7 +785,6 @@ io.on("connection", socket => {
     finishFriendCall(userId);
   });
 
-  // Leave random chat
   socket.on("leave-queue", () => {
     removeFromQueue(socket.id);
   });
@@ -802,7 +805,11 @@ io.on("connection", socket => {
       removeUserSocket(userId, socket.id);
 
       if (!onlineUsers.has(userId)) {
-        finishFriendCall(userId);
+        const otherId = activeCalls.get(userId);
+
+        if (otherId && !onlineUsers.has(otherId)) {
+          finishFriendCall(userId, false);
+        }
       }
     }
   });
