@@ -262,11 +262,14 @@ async function removePushSubscription(endpoint) {
   }
 }
 
+// Improved push diagnostics
 async function sendPushToUser(userId, payload) {
   if (!pushReady || !SUPABASE_SERVICE_ROLE_KEY) {
-    console.warn("Push skipped: Web Push or Supabase service role is not configured.");
+    console.error("PUSH FAILED: Push configuration or Supabase service role is missing.");
     return;
   }
+
+  console.log("PUSH START: Sending notification to user:", userId);
 
   const params = new URLSearchParams({
     select: "subscription,endpoint",
@@ -276,28 +279,39 @@ async function sendPushToUser(userId, payload) {
   const response = await adminRequest(`push_subscriptions?${params}`);
 
   if (!response.ok) {
-    console.error("Could not load push subscriptions:", await response.text());
+    console.error("PUSH DATABASE ERROR:", await response.text());
     return;
   }
 
   const subscriptions = await response.json();
 
-  await Promise.allSettled(
-    subscriptions.map(async row => {
-      try {
-        await webpush.sendNotification(
-          row.subscription,
-          JSON.stringify(payload)
-        );
-      } catch (error) {
-        console.error("Push delivery failed:", error.statusCode || error.message);
+  console.log("PUSH SUBSCRIPTIONS FOUND:", subscriptions.length);
 
-        if (error.statusCode === 404 || error.statusCode === 410) {
-          await removePushSubscription(row.endpoint);
-        }
+  if (subscriptions.length === 0) {
+    console.error("PUSH FAILED: Receiver has no saved subscription.");
+    return;
+  }
+
+  for (const row of subscriptions) {
+    try {
+      const result = await webpush.sendNotification(
+        row.subscription,
+        JSON.stringify(payload)
+      );
+
+      console.log("PUSH ACCEPTED BY PUSH SERVICE:", result.statusCode);
+    } catch (error) {
+      console.error(
+        "PUSH DELIVERY FAILED:",
+        error.statusCode || "no-status",
+        error.message
+      );
+
+      if (error.statusCode === 404 || error.statusCode === 410) {
+        await removePushSubscription(row.endpoint);
       }
-    })
-  );
+    }
+  }
 }
 
 async function createPendingCall(callerId, recipientId, callType) {
@@ -653,11 +667,6 @@ io.on("connection", socket => {
       toUserId === userId
     ) {
       socket.emit("friend-call-error", "Invalid friend.");
-      return;
-    }
-
-    if (!["audio", "video"].includes(callType)) {
-      socket.emit("friend-call-error", "Invalid call type.");
       return;
     }
 
